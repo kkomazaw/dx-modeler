@@ -1,0 +1,79 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  db:
+    image: docker.io/library/postgres:15-alpine
+    container_name: dx-modeler-db
+    environment:
+      POSTGRES_DB: dxmodeler
+      POSTGRES_USER: dxuser
+      POSTGRES_PASSWORD: dxpassword
+    ports:
+      - "5432:5432"
+    volumes:
+      - dx-modeler-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dxuser -d dxmodeler"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis Cache
+  redis:
+    image: docker.io/library/redis:7-alpine
+    container_name: dx-modeler-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - dx-modeler-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Backend API
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: dx-modeler-api
+    environment:
+      - DATABASE_URL=postgresql://dxuser:dxpassword@db:5432/dxmodeler
+      - REDIS_URL=redis://redis:6379/0
+      - SECRET_KEY=your-secret-key-change-in-production
+      - NOTEBOOKLM_API_KEY=${NOTEBOOKLM_API_KEY:-}
+      - CLAUDE_API_KEY=${CLAUDE_API_KEY:-}
+      - ENVIRONMENT=development
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app:z
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # Frontend
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.dev
+    container_name: dx-modeler-frontend
+    environment:
+      - VITE_API_URL=http://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+    volumes:
+      - ./frontend:/app:z
+      - /app/node_modules
+    command: npm run dev -- --host 0.0.0.0
+
+volumes:
+  dx-modeler-postgres:
+  dx-modeler-redis:

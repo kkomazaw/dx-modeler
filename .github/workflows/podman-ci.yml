@@ -1,0 +1,164 @@
+name: Podman CI/CD
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+jobs:
+  test-backend:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          cd backend
+          pip install -r requirements.txt
+
+      - name: Run linting
+        run: |
+          cd backend
+          flake8 app/ --max-line-length=100
+
+      - name: Run tests
+        run: |
+          cd backend
+          pytest tests/ --cov=app --cov-report=xml
+
+      - name: Upload coverage
+        uses: codecov/codecov-action@v3
+        with:
+          file: ./backend/coverage.xml
+          flags: backend
+
+  test-frontend:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: '18'
+
+      - name: Install dependencies
+        run: |
+          cd frontend
+          npm ci
+
+      - name: Run linting
+        run: |
+          cd frontend
+          npm run lint
+
+      - name: Run tests
+        run: |
+          cd frontend
+          npm test
+
+  build-with-podman:
+    runs-on: ubuntu-latest
+    needs: [test-backend, test-frontend]
+
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Install Podman
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y podman
+
+      - name: Build backend image
+        run: |
+          cd backend
+          podman build -t dx-modeler-api:${{ github.sha }} .
+
+      - name: Build frontend image
+        run: |
+          cd frontend
+          podman build -t dx-modeler-frontend:${{ github.sha }} .
+
+      - name: Test containers
+        run: |
+          # Run backend container
+          podman run -d --name test-api \
+            -e DATABASE_URL=postgresql://test:test@localhost:5432/test \
+            -e REDIS_URL=redis://localhost:6379 \
+            -p 8000:8000 \
+            dx-modeler-api:${{ github.sha }}
+
+          # Wait for API to be ready
+          sleep 10
+
+          # Health check
+          curl -f http://localhost:8000/health || exit 1
+
+          # Cleanup
+          podman stop test-api
+          podman rm test-api
+
+      - name: Save images (optional)
+        if: github.ref == 'refs/heads/main'
+        run: |
+          podman save dx-modeler-api:${{ github.sha }} -o api-image.tar
+          podman save dx-modeler-frontend:${{ github.sha }} -o frontend-image.tar
+
+      - name: Upload artifacts
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v3
+        with:
+          name: container-images
+          path: |
+            api-image.tar
+            frontend-image.tar
+
+  # Optional: Push to container registry
+  push-images:
+    runs-on: ubuntu-latest
+    needs: build-with-podman
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Install Podman
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y podman
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v3
+        with:
+          name: container-images
+
+      - name: Load images
+        run: |
+          podman load -i api-image.tar
+          podman load -i frontend-image.tar
+
+      - name: Login to registry
+        run: |
+          echo "${{ secrets.REGISTRY_PASSWORD }}" | \
+            podman login -u "${{ secrets.REGISTRY_USERNAME }}" \
+            --password-stdin ${{ secrets.REGISTRY_URL }}
+
+      - name: Tag and push
+        run: |
+          # Tag images
+          podman tag dx-modeler-api:${{ github.sha }} \
+            ${{ secrets.REGISTRY_URL }}/dx-modeler-api:latest
+          podman tag dx-modeler-frontend:${{ github.sha }} \
+            ${{ secrets.REGISTRY_URL }}/dx-modeler-frontend:latest
+
+          # Push images
+          podman push ${{ secrets.REGISTRY_URL }}/dx-modeler-api:latest
+          podman push ${{ secrets.REGISTRY_URL }}/dx-modeler-frontend:latest
